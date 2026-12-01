@@ -1,0 +1,333 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<link rel="icon" href="data:,">
+<title>Gravity Flip — a one-button runner</title>
+<style>
+  html, body { margin: 0; padding: 0; height: 100%; background: #0d0b16; overflow: hidden; }
+  body { display: flex; align-items: center; justify-content: center; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
+  #wrap { position: relative; width: min(100vw, 177.78vh); height: min(100vh, 56.25vw); }
+  canvas { display: block; width: 100%; height: 100%; touch-action: none; cursor: pointer; }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="game" width="960" height="540"></canvas></div>
+<script>
+"use strict";
+
+// Gravity Flip — a one-button runner built from one prompt.
+// Press Space (or tap / click) to flip gravity. Dodge the spikes on the
+// ceiling and the floor, grab the coins, and chase your best score.
+
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+const W = canvas.width, H = canvas.height;
+const FLOOR = H - 56, CEIL = 56;           // ground lines
+const GRAVITY = 0.55, RUN_SPEED = 4.6;     // physics
+const PLAYER_SIZE = 30;
+
+const params = new URLSearchParams(location.search);
+const AUTOPLAY = params.get("autoplay") === "1";
+
+// --- sound: tiny WebAudio blips, no assets ---
+let audioCtx = null;
+function ensureAudio() {
+  if (!audioCtx) {
+    try { audioCtx = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { audioCtx = null; }
+  }
+  if (audioCtx && audioCtx.state === "suspended") audioCtx.resume();
+}
+function blip(freq, dur, type, vol, slideTo) {
+  if (!audioCtx) return;
+  const t = audioCtx.currentTime;
+  const osc = audioCtx.createOscillator();
+  const gain = audioCtx.createGain();
+  osc.type = type || "square";
+  osc.frequency.setValueAtTime(freq, t);
+  if (slideTo) osc.frequency.exponentialRampToValueAtTime(slideTo, t + dur);
+  gain.gain.setValueAtTime(vol || 0.12, t);
+  gain.gain.exponentialRampToValueAtTime(0.001, t + dur);
+  osc.connect(gain); gain.connect(audioCtx.destination);
+  osc.start(t); osc.stop(t + dur + 0.02);
+}
+const sfx = {
+  flip()  { blip(320, 0.09, "square", 0.10, 620); },
+  coin()  { blip(880, 0.08, "sine", 0.14, 1320); setTimeout(() => blip(1320, 0.12, "sine", 0.12), 70); },
+  death() { blip(220, 0.35, "sawtooth", 0.14, 55); },
+  start() { blip(440, 0.1, "square", 0.10, 880); }
+};
+
+// --- state ---
+let state = "start";           // "start" | "playing" | "over"
+let player, spikes, coins, particles, score, coinCount, speed, spawnTimer, coinTimer, distance;
+let best = 0;
+try { best = parseInt(localStorage.getItem("gravityFlipBest") || "0", 10) || 0; } catch (e) { best = 0; }
+
+function reset() {
+  player = { x: 150, y: FLOOR - PLAYER_SIZE, vy: 0, flipped: false, rot: 0 };
+  spikes = []; coins = []; particles = [];
+  score = 0; coinCount = 0; speed = RUN_SPEED; distance = 0;
+  spawnTimer = 70; coinTimer = 45;
+}
+
+function flipGravity() {
+  if (state !== "playing") return;
+  player.flipped = !player.flipped;
+  player.vy = 0;
+  sfx.flip();
+  burst(player.x + PLAYER_SIZE / 2, player.y + PLAYER_SIZE / 2, "#7c5cff", 6);
+}
+
+function startGame() {
+  ensureAudio();
+  reset();
+  state = "playing";
+  sfx.start();
+}
+
+function gameOver() {
+  state = "over";
+  sfx.death();
+  burst(player.x + PLAYER_SIZE / 2, player.y + PLAYER_SIZE / 2, "#ff5470", 26);
+  if (score > best) {
+    best = score;
+    try { localStorage.setItem("gravityFlipBest", String(best)); } catch (e) {}
+  }
+}
+
+function burst(x, y, color, n) {
+  for (let i = 0; i < n; i++) {
+    particles.push({ x, y, vx: (Math.random() - 0.5) * 7, vy: (Math.random() - 0.5) * 7, life: 22 + Math.random() * 14, color });
+  }
+}
+
+// --- spawning ---
+function spawnSpike() {
+  const onCeil = Math.random() < 0.5;
+  const w = 26 + Math.random() * 22;
+  spikes.push({ x: W + 20, w, onCeil, h: 30 + Math.random() * 14 });
+}
+function spawnCoin() {
+  const onCeil = Math.random() < 0.5;
+  const y = onCeil ? CEIL + 34 : FLOOR - 34;
+  coins.push({ x: W + 20, y, r: 12, taken: false, spin: Math.random() * Math.PI * 2 });
+}
+
+// --- update ---
+function update() {
+  if (state !== "playing") return;
+  distance += speed;
+  score = Math.floor(distance / 10) + coinCount * 25;
+  speed = Math.min(RUN_SPEED + distance / 9000, 8.2);
+
+  // player physics
+  const g = player.flipped ? -GRAVITY : GRAVITY;
+  player.vy += g;
+  player.y += player.vy;
+  const groundY = player.flipped ? CEIL : FLOOR - PLAYER_SIZE;
+  if (player.flipped ? player.y <= CEIL : player.y >= FLOOR - PLAYER_SIZE) {
+    player.y = groundY;
+    player.vy = 0;
+  }
+  player.rot += (player.flipped ? -1 : 1) * 0.06;
+
+  // spawn
+  if (--spawnTimer <= 0) { spawnSpike(); spawnTimer = 62 + Math.random() * 55 - Math.min(distance / 1200, 18); }
+  if (--coinTimer <= 0) { spawnCoin(); coinTimer = 90 + Math.random() * 90; }
+
+  // move obstacles + coins
+  for (const s of spikes) s.x -= speed;
+  for (const c of coins) { c.x -= speed; c.spin += 0.12; }
+  spikes = spikes.filter((s) => s.x + s.w > -30);
+  coins = coins.filter((c) => c.x + c.r > -30 && !c.taken);
+
+  // collisions
+  const px = player.x, py = player.y, ps = PLAYER_SIZE;
+  for (const s of spikes) {
+    const sy = s.onCeil ? CEIL : FLOOR - s.h;
+    if (px + ps - 6 > s.x && px + 6 < s.x + s.w && py + ps - 4 > sy && py + 4 < sy + s.h) { gameOver(); return; }
+  }
+  for (const c of coins) {
+    const cx = player.x + ps / 2, cy = player.y + ps / 2;
+    if (!c.taken && Math.hypot(cx - c.x, cy - c.y) < c.r + ps / 2 - 4) {
+      c.taken = true; coinCount++;
+      sfx.coin();
+      burst(c.x, c.y, "#ffd23f", 10);
+    }
+  }
+
+  for (const p of particles) { p.x += p.vx; p.y += p.vy; p.vy += 0.12; p.life--; }
+  particles = particles.filter((p) => p.life > 0);
+
+  // autoplay bot: flip when a spike looms on the surface we are running on
+  if (AUTOPLAY) autoplayThink();
+}
+
+function autoplayThink() {
+  const surface = player.flipped ? "ceil" : "floor";
+  let threat = null;
+  for (const s of spikes) {
+    const onPlayerSurface = (s.onCeil && surface === "ceil") || (!s.onCeil && surface === "floor");
+    if (onPlayerSurface && s.x > player.x && (threat === null || s.x < threat.x)) threat = s;
+  }
+  if (threat && threat.x - (player.x + PLAYER_SIZE) < 190) flipGravity();
+  // also grab a nearby coin on the other surface when it is safe
+  if (!threat) {
+    for (const c of coins) {
+      const coinOnOther = (c.y < H / 2) !== (player.y < H / 2);
+      if (coinOnOther && c.x > player.x && c.x - player.x < 120) { flipGravity(); break; }
+    }
+  }
+}
+
+// --- draw ---
+function drawSpike(s) {
+  ctx.fillStyle = "#ff5470";
+  ctx.beginPath();
+  if (s.onCeil) {
+    ctx.moveTo(s.x, CEIL); ctx.lineTo(s.x + s.w / 2, CEIL + s.h); ctx.lineTo(s.x + s.w, CEIL);
+  } else {
+    ctx.moveTo(s.x, FLOOR); ctx.lineTo(s.x + s.w / 2, FLOOR - s.h); ctx.lineTo(s.x + s.w, FLOOR);
+  }
+  ctx.closePath(); ctx.fill();
+  ctx.fillStyle = "rgba(255,255,255,0.25)";
+  ctx.fillRect(s.x + s.w / 2 - 2, s.onCeil ? CEIL : FLOOR - s.h, 4, s.h * 0.55);
+}
+
+function draw() {
+  // sky
+  const grad = ctx.createLinearGradient(0, 0, 0, H);
+  grad.addColorStop(0, "#171233"); grad.addColorStop(0.5, "#241b4d"); grad.addColorStop(1, "#171233");
+  ctx.fillStyle = grad; ctx.fillRect(0, 0, W, H);
+
+  // stars (fixed pseudo-random scatter, seeded so the sky is stable)
+  ctx.fillStyle = "rgba(255,255,255,0.5)";
+  let seed = 1234567;
+  const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+  for (let i = 0; i < 60; i++) {
+    const sx = rnd() * W, sy = CEIL + 8 + rnd() * (FLOOR - CEIL - 16);
+    ctx.fillRect(sx, sy, 2, 2);
+  }
+
+  // scrolling ground lines
+  ctx.fillStyle = "#2c2352";
+  ctx.fillRect(0, 0, W, CEIL);
+  ctx.fillRect(0, FLOOR, W, H - FLOOR);
+  ctx.fillStyle = "#7c5cff";
+  ctx.fillRect(0, CEIL - 3, W, 3);
+  ctx.fillRect(0, FLOOR, W, 3);
+
+  // coins
+  for (const c of coins) {
+    ctx.save();
+    ctx.translate(c.x, c.y);
+    ctx.scale(Math.abs(Math.cos(c.spin)) * 0.7 + 0.3, 1);
+    ctx.fillStyle = "#ffd23f";
+    ctx.beginPath(); ctx.arc(0, 0, c.r, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = "#b8860b";
+    ctx.beginPath(); ctx.arc(0, 0, c.r - 4, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = "#ffd23f";
+    ctx.font = "bold 13px sans-serif"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    ctx.fillText("$", 0, 0);
+    ctx.restore();
+  }
+
+  // spikes
+  for (const s of spikes) drawSpike(s);
+
+  // particles
+  for (const p of particles) {
+    ctx.globalAlpha = Math.max(p.life / 30, 0);
+    ctx.fillStyle = p.color;
+    ctx.fillRect(p.x - 3, p.y - 3, 6, 6);
+  }
+  ctx.globalAlpha = 1;
+
+  // player
+  ctx.save();
+  ctx.translate(player.x + PLAYER_SIZE / 2, player.y + PLAYER_SIZE / 2);
+  ctx.rotate(player.rot);
+  ctx.fillStyle = "#4ade80";
+  ctx.fillRect(-PLAYER_SIZE / 2, -PLAYER_SIZE / 2, PLAYER_SIZE, PLAYER_SIZE);
+  ctx.fillStyle = "#0d0b16";
+  const eyeY = player.flipped ? 5 : -5;
+  ctx.fillRect(-2, eyeY - 4, 8, 8);
+  ctx.fillRect(6, eyeY - 4, 8, 8);
+  ctx.restore();
+
+  // HUD (kept inside the ceiling strip, above the play area)
+  ctx.fillStyle = "#ffffff";
+  ctx.font = "bold 24px sans-serif"; ctx.textAlign = "left"; ctx.textBaseline = "top";
+  ctx.fillText("SCORE " + score, 18, 8);
+  ctx.font = "bold 15px sans-serif";
+  ctx.fillStyle = "#ffd23f";
+  ctx.fillText("COINS " + coinCount, 18, 36);
+  ctx.fillStyle = "rgba(255,255,255,0.65)";
+  ctx.textAlign = "right";
+  ctx.fillText("BEST " + best, W - 18, 8);
+  ctx.fillText(player.flipped ? "GRAVITY: UP" : "GRAVITY: DOWN", W - 18, 34);
+
+  if (state === "start") drawStart();
+  if (state === "over") drawGameOver();
+}
+
+function overlayPanel(title, lines, hint) {
+  ctx.fillStyle = "rgba(10,8,24,0.72)";
+  ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = "#ffffff";
+  ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  ctx.font = "bold 64px sans-serif";
+  ctx.fillText(title, W / 2, H / 2 - 96);
+  ctx.font = "24px sans-serif";
+  ctx.fillStyle = "#cfc8ff";
+  lines.forEach((line, i) => ctx.fillText(line, W / 2, H / 2 - 18 + i * 34));
+  ctx.font = "bold 22px sans-serif";
+  ctx.fillStyle = "#ffd23f";
+  ctx.fillText(hint, W / 2, H / 2 + 96);
+}
+
+function drawStart() {
+  overlayPanel("GRAVITY FLIP", [
+    "One button. One runner. Two directions of gravity.",
+    "SPACE or TAP to flip — dodge the spikes, grab the coins."
+  ], "PRESS SPACE OR TAP TO START");
+}
+
+function drawGameOver() {
+  overlayPanel("GAME OVER", [
+    "Score: " + score + "    Coins: " + coinCount,
+    "Best score: " + best + (score >= best && score > 0 ? "  — new best!" : "")
+  ], "PRESS SPACE OR TAP TO PLAY AGAIN");
+}
+
+// --- input ---
+function onPress() {
+  ensureAudio();
+  if (state === "start") startGame();
+  else if (state === "playing") flipGravity();
+  else if (state === "over") startGame();
+}
+window.addEventListener("keydown", (e) => {
+  if (e.code === "Space" || e.code === "ArrowUp") { e.preventDefault(); onPress(); }
+});
+canvas.addEventListener("pointerdown", (e) => { e.preventDefault(); onPress(); });
+
+// autoplay starts itself for filming
+if (AUTOPLAY) startGame();
+
+// --- main loop ---
+let last = performance.now();
+function loop(now) {
+  const dt = Math.min(now - last, 50);
+  last = now;
+  update(dt);
+  draw();
+  requestAnimationFrame(loop);
+}
+if (state === "start") reset();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
